@@ -2506,6 +2506,21 @@ void FDawnDynamicRHI::RHISubmitCommandLists(FRHISubmitCommandListsArgs&& Args)
 
 void FDawnDynamicRHI::RHIEndFrame(const FRHIEndFrameArgs& Args)
 {
+	// WNDR SINGLETHREAD: the RHI-submit dispatch task (RHISubmitCommandLists ->
+	// SubmitToQueue -> wgpuQueueSubmit) is enqueued to the render(=game)-thread-local
+	// TaskGraph queue, but single-threaded on wasm that queue suffers a lost-wakeup:
+	// FRHICommandListExecutor::Submit parks on the named-thread stall event and the
+	// dispatch task never runs, so wgpuQueueSubmit is never called (wgpuSubmit=0,
+	// presentedFrame=-1) even though the frame's draws are fully encoded inline
+	// (Bypass) into CommandEncoder. RHIEndFrame IS reached every frame on the game
+	// thread, so flush the pending command encoder here. SubmitToQueue() is a no-op
+	// when there is no open encoder, and it nulls CommandEncoder, so if the stuck
+	// dispatch task ever does run its SubmitToQueue() is harmless (double-submit safe).
+	if (CommandContext.IsValid())
+	{
+		CommandContext->SubmitToQueue();
+	}
+
 	// FRAMESUM: per-frame pass/draw accounting (see DawnCommandContext.cpp).
 	{ extern void DawnDiagFrameSummaryTick(); DawnDiagFrameSummaryTick(); }
 	// GPUREADBACK probe support: pump instance events once per frame so
