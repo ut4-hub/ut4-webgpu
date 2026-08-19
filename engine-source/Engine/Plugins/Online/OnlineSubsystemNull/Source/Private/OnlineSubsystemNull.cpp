@@ -185,11 +185,16 @@ bool FOnlineSubsystemNull::Tick(float DeltaTime)
 	if (OnlineAsyncTaskThreadRunnable)
 	{
 		OnlineAsyncTaskThreadRunnable->GameTick();
-#if PLATFORM_WASM
-		// WNDR SINGLETHREAD: no dedicated online worker on wasm -> pump the
-		// online-side async task processing inline here on the game thread.
-		OnlineAsyncTaskThreadRunnable->Tick();
-#endif
+		// WNDR SINGLETHREAD (wasm): no dedicated online worker. We intentionally
+		// do NOT call OnlineAsyncTaskThreadRunnable->Tick() here: its OnlineTick()
+		// asserts (currentThreadId == OnlineThreadId || !SupportsMultithreading()),
+		// which fails on the game thread (OnlineThreadId==0, no worker) while
+		// SimplyStream reports SupportsMultithreading()==true -> html5_break_msg,
+		// killing the game thread at frame ~3 -> submit/present never happens.
+		// Under -playoffline + Null OSS the async queue is inert (OnlineTick does no
+		// real work), so skipping it is safe; GameTick() above still drains the
+		// out-queue. (Root inconsistency is SupportsMultithreading()==true; a
+		// broader single-thread-mode flip is deferred as higher blast radius.)
 	}
 
 	if (SessionInterface.IsValid())
