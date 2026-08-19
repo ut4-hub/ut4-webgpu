@@ -3455,7 +3455,43 @@ void FDawnDynamicRHI::RHIUpdateTexture2D(FRHICommandListBase& RHICmdList, FRHITe
 
 void FDawnDynamicRHI::RHIUpdateTexture3D(FRHICommandListBase& RHICmdList, FRHITexture* Texture, uint32 MipIndex, const struct FUpdateTextureRegion3D& UpdateRegion, uint32 SourceRowPitch, uint32 SourceDepthPitch, const uint8* SourceData)
 {
-	checkNoEntry();
+	// Volume textures (color-grading LUT, volumetric fog, etc.) update through this
+	// path. The checkNoEntry() stub trapped single-threaded on wasm and killed the
+	// frame during render (before submit -> CommandEncoder null -> no present).
+	// Upload the dirty 3D region via wgpuQueueWriteTexture, mirroring RHIUpdateTexture2D
+	// but with a Z origin / depth extent and the source depth pitch.
+	FDawnTexture* Tex = static_cast<FDawnTexture*>(Texture);
+	if (!Tex || !Tex->Texture || !SourceData || SourceRowPitch == 0
+		|| UpdateRegion.Width == 0 || UpdateRegion.Height == 0 || UpdateRegion.Depth == 0)
+	{
+		return;
+	}
+	const FRHITextureDesc& Desc = Tex->GetDesc();
+	const FPixelFormatInfo& Fmt = GPixelFormats[Desc.Format];
+	if (Fmt.BlockSizeX > 1)
+	{
+		// No compressed volume region-updates on this path (uncompressed LUT/fog only).
+		return;
+	}
+	const uint32 BlockBytes = (uint32)Fmt.BlockBytes;
+	const uint8* Src = SourceData
+		+ (uint64)UpdateRegion.SrcZ * SourceDepthPitch
+		+ (uint64)UpdateRegion.SrcY * SourceRowPitch
+		+ (uint64)UpdateRegion.SrcX * BlockBytes;
+	WGPUTexelCopyTextureInfo Dst = {};
+	Dst.texture = Tex->Texture;
+	Dst.mipLevel = MipIndex;
+	Dst.origin = { UpdateRegion.DestX, UpdateRegion.DestY, UpdateRegion.DestZ };
+	WGPUTexelCopyBufferLayout Layout = {};
+	Layout.bytesPerRow = SourceRowPitch;
+	Layout.rowsPerImage = UpdateRegion.Height;
+	WGPUExtent3D Size = { UpdateRegion.Width, UpdateRegion.Height, UpdateRegion.Depth };
+	// Tight span WebGPU actually reads (avoid overreading the source past the last
+	// slice/row, same reasoning as the 2D path).
+	const size_t DataSize = (size_t)SourceDepthPitch * (size_t)(UpdateRegion.Depth - 1)
+		+ (size_t)SourceRowPitch * (size_t)(UpdateRegion.Height - 1)
+		+ (size_t)UpdateRegion.Width * (size_t)BlockBytes;
+	wgpuQueueWriteTexture(Queue, &Dst, Src, DataSize, &Layout, &Size);
 }
 
 void FDawnDynamicRHI::RHIMapStagingSurface(FRHITexture* Texture, FRHIGPUFence* Fence, void*& OutData, int32& OutWidth, int32& OutHeight, uint32 GPUIndex)
