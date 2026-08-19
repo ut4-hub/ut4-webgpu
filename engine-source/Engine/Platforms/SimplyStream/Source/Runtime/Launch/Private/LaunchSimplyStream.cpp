@@ -165,6 +165,12 @@ static void ApplyWndrWasmSyncRenderOverrides()
 		// Hardware occlusion culling: DawnRHI has no real render queries (its
 		// stubs report "everything visible"); turn the whole pass off.
 		TEXT("r.AllowOcclusionQueries"),
+		// WNDR 2026-08-19 (worker-death survival): async font lazy loads run
+		// FAsyncLoadFontFaceData on a POOL worker doing IoStore file IO — the
+		// known-fragile off-main-thread path, and the FONTCYCLE guard only
+		// covers the synchronous GetFontFace route. Force fonts to load
+		// synchronously on the calling thread.
+		TEXT("Slate.Font.AsyncLazyLoad"),
 	};
 	for (const TCHAR* Name : CVarsToZero)
 	{

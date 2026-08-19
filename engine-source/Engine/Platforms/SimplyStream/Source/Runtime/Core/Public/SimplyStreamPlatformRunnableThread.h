@@ -11,6 +11,9 @@
 
 #include <pthread.h>
 #include <emscripten/threading.h>
+#include <emscripten/stack.h> // WNDR WORKERSTK: per-thread stack bounds
+#include <stdio.h>
+#include "Containers/StringConv.h"
 #include "Runtime/Core/Private/HAL/PThreadRunnableThread.h"
 
 /**
@@ -31,11 +34,15 @@ protected:
 
 	virtual int CreateThreadWithName(pthread_t* HandlePtr, pthread_attr_t* AttrPtr, PthreadEntryPoint Proc, void* Arg, const ANSICHAR* Name) override
 	{
+		size_t WndrAttrStk = 0; if (AttrPtr) { pthread_attr_getstacksize(AttrPtr, &WndrAttrStk); }
+		printf("WNDR WORKERSTK name=%s attr_stacksize=%zu\n", Name ? Name : "(null)", WndrAttrStk); fflush(stdout);
 		int rc = pthread_create(HandlePtr, AttrPtr, Proc, Arg);
 		if (rc == 0)
 			emscripten_set_thread_name(*HandlePtr, Name);
 		return rc;
 	}
+
+	
 
 	// STACKFIX (2026-08-18 worker stack-overflow ~11s in): UE ALWAYS passes an
 	// explicit per-thread stack size to pthread_attr_setstacksize

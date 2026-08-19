@@ -72,21 +72,35 @@ static IModuleInterface* LoadSubsystemModule(const FString& SubsystemName, const
 			// memoize failures - in this static wasm build a module that
 			// failed to load once will fail forever; endless per-tick retries
 			// just repeat the recursion risk.
+			// v2: PROCESS-GLOBAL (the per-thread version proved insufficient
+			// live: the main thread memoized the failure but a WORKER thread
+			// re-entered the same load with its own empty thread-local sets
+			// and recursed to a stack overflow). One critical section +
+			// shared sets: a load in progress OR permanently failed on ANY
+			// thread returns null everywhere.
 			{
-				static thread_local TSet<FName> WndrLoadingNow;
-				static thread_local TSet<FName> WndrFailedForever;
-				if (WndrLoadingNow.Contains(ModuleName) || WndrFailedForever.Contains(ModuleName))
+				static FCriticalSection WndrOSSGuardCS;
+				static TSet<FName> WndrLoadingNow;
+				static TSet<FName> WndrFailedForever;
 				{
-					return nullptr;
+					FScopeLock WndrLock(&WndrOSSGuardCS);
+					if (WndrLoadingNow.Contains(ModuleName) || WndrFailedForever.Contains(ModuleName))
+					{
+						return nullptr;
+					}
+					WndrLoadingNow.Add(ModuleName);
 				}
-				WndrLoadingNow.Add(ModuleName);
 				ModuleManager.LoadModule(ModuleName);
-				WndrLoadingNow.Remove(ModuleName);
-				if (!ModuleManager.GetModule(ModuleName))
+				const bool bWndrLoaded = (ModuleManager.GetModule(ModuleName) != nullptr);
 				{
-					static uint32 WndrFailLogs = 0;
-					if (WndrFailLogs++ < 8) { printf("WNDR OSSGUARD: module %s failed to load - never retrying on this thread\n", TCHAR_TO_UTF8(*ModuleName.ToString())); fflush(stdout); }
-					WndrFailedForever.Add(ModuleName);
+					FScopeLock WndrLock(&WndrOSSGuardCS);
+					WndrLoadingNow.Remove(ModuleName);
+					if (!bWndrLoaded && !WndrFailedForever.Contains(ModuleName))
+					{
+						static uint32 WndrFailLogs = 0;
+						if (WndrFailLogs++ < 8) { printf("WNDR OSSGUARD: module %s failed to load - never retrying (any thread)\n", TCHAR_TO_UTF8(*ModuleName.ToString())); fflush(stdout); }
+						WndrFailedForever.Add(ModuleName);
+					}
 				}
 			}
 #else
@@ -102,6 +116,28 @@ static IModuleInterface* LoadSubsystemModule(const FString& SubsystemName, const
 
 void FOnlineSubsystemModule::StartupModule()
 {
+#if PLATFORM_WASM
+	// WNDR STARTGUARD (the ~11s worker stack overflow — the -g2 symbolized
+	// stack names THIS function as the recursing frame): while StartupModule
+	// is still executing, FModuleManager has not yet marked the
+	// "OnlineSubsystem" module loaded, so ANY transitive
+	// FModuleManager::LoadModule[Checked]("OnlineSubsystem") triggered by the
+	// subsystem/module loads below (LoadDefaultSubsystem ->
+	// LoadSubsystemModule -> LoadModule("OnlineSubsystemSimplyStream") ->
+	// that module's own startup fetching the OnlineSubsystem module, or any
+	// AdditionalModulesToLoad doing the same) re-invokes StartupModule ->
+	// unbounded recursion -> stack overflow on whichever thread triggered it.
+	// The FIRST invocation does the real work; re-entries (any thread) return
+	// immediately — the outer in-flight call completes the setup they wanted.
+	// Process-global + atomic: the recursion was observed on a WORKER thread.
+	static volatile int8 WndrStartupRan = 0;
+	if (FPlatformAtomics::InterlockedExchange(&WndrStartupRan, (int8)1) != 0)
+	{
+		static uint32 WndrReentryLogs = 0;
+		if (WndrReentryLogs++ < 8) { printf("WNDR STARTGUARD: FOnlineSubsystemModule::StartupModule re-entry blocked (n=%u)\n", WndrReentryLogs); fflush(stdout); }
+		return;
+	}
+#endif
 	// These should not be LoadModuleChecked because these modules might not exist
 	// For all modules loaded here, we want to ensure they will still exist during ShutdownModule.
 	// We will always load these modules at the cost of extra modules loaded for the few OSS (like Null) that don't use it.

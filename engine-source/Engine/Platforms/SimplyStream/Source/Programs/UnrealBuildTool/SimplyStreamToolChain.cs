@@ -65,7 +65,7 @@ namespace UnrealBuildTool
 		static bool useUBsan = false;
 		static bool useAsan = false;
 		static bool useLsan = false;
-		static bool enableSAFE_HEAP = false;
+		static bool enableSAFE_HEAP = false; // DIAG done 2026-08-19: SAFE_HEAP found 0 heap OOB writes (recursion, not stray write); alignment strictness false-positives on IoStore
 		static bool enableAA = true;
 		static bool enableDebug = false;
 		static bool enableDwarf5 = false; // debugging doesnt work well without this enabled, can crash compiler
@@ -612,7 +612,8 @@ namespace UnrealBuildTool
 			if (enableShippingAssertions)
 			{
 				Result += " -sWARN_UNALIGNED=1";
-				Result += " -sASSERTIONS=1"; // 2 can increase function calls 2x?
+				Result += " -sASSERTIONS=1"; // (2 was diag-only 2026-08-19)
+				Result += " -g2"; // keep function names in the wasm name section — symbolized stacks named the real recursion site
 				//Result += " -sGL_ASSERTIONS";
 				if (enableDebug)
 				{
@@ -620,15 +621,21 @@ namespace UnrealBuildTool
 				}
 				else
 				{
-					// Level 2 instruments every wasm function and taxes both binary size and runtime. Shipping still
-					// keeps Emscripten's low-cost stack-boundary check without carrying per-function instrumentation.
-					Result += " -sSTACK_OVERFLOW_CHECK=1";
+					// DIAG 2026-08-19 (silent worker recursion hunt): level 2
+					// instruments EVERY function prologue and aborts WHILE the
+					// recursion is still on the stack — with -g2 the abort JS
+					// stack names the repeating function (this is how the
+					// checkStackCookie-at-entry failure mode hid the culprit).
+					// enableDwarf5=false so the binaryen pass is usable.
+					// Revert to 1 after the recursion is named.
+					Result += " -sSTACK_OVERFLOW_CHECK=1"; // (=2 was diag-only 2026-08-19: per-function check never tripped -> not stack descent)
 				}
 			}
 
 			if (enableSAFE_HEAP && (LinkEnvironment.Configuration == CppConfiguration.Debug || LinkEnvironment.Configuration == CppConfiguration.Development))
 			{
 				Result += " -sSAFE_HEAP=1"; //2 for wasm only
+				Result += " -g2"; // DIAG: keep function names in the wasm name section for symbolized stacks
 				//Result += " -sSAFE_HEAP_LOG=1";
 			}
 
