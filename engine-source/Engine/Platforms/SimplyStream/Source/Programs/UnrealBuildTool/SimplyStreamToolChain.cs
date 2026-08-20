@@ -65,7 +65,7 @@ namespace UnrealBuildTool
 		static bool useUBsan = false;
 		static bool useAsan = false;
 		static bool useLsan = false;
-		static bool enableSAFE_HEAP = false; // DIAG done 2026-08-19: SAFE_HEAP found 0 heap OOB writes (recursion, not stray write); alignment strictness false-positives on IoStore
+		static bool enableSAFE_HEAP = true; // WNDR re-enabled 2026-08-19 post-check-fixes: the check() traps (RHIUpdateTexture3D/InitializeImmediateContexts) that masked as OOB are fixed; re-run SAFE_HEAP to name the remaining GENUINE pool-worker memory fault. alignfault suppressed client-side (IoStore unaligned reads are fine); segfault stays fatal.
 		static bool enableAA = true;
 		static bool enableDebug = false;
 		static bool enableDwarf5 = false; // debugging doesnt work well without this enabled, can crash compiler
