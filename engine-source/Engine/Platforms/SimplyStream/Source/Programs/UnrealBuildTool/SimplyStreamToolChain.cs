@@ -290,6 +290,12 @@ namespace UnrealBuildTool
 
 			Arguments.Add("-fno-strict-aliasing");
 			//Arguments.Add("-fno-builtin");
+			// WNDR BADCOPY DIAG: prevent clang from lowering explicit memcpy/memmove CALLS to an
+			// inlined wasm memory.copy, so they route through the libc symbol -> caught by the
+			// -Wl,--wrap=memcpy/memmove BADCOPY guard in SimplyStreamPlatformBootShims.cpp, which
+			// names the exact game-thread base-pass caller doing the corrupt-size copy.
+			Arguments.Add("-fno-builtin-memcpy");
+			Arguments.Add("-fno-builtin-memmove");
 			// Replace all usage of Result with Arguments.Add
 			if (useUBsan && useAsan && useLsan)
 			{
