@@ -65,7 +65,7 @@ namespace UnrealBuildTool
 		static bool useUBsan = false;
 		static bool useAsan = false;
 		static bool useLsan = false;
-		static bool enableSAFE_HEAP = true; // WNDR re-enabled 2026-08-19 post-check-fixes: the check() traps (RHIUpdateTexture3D/InitializeImmediateContexts) that masked as OOB are fixed; re-run SAFE_HEAP to name the remaining GENUINE pool-worker memory fault. alignfault suppressed client-side (IoStore unaligned reads are fine); segfault stays fatal.
+		static bool enableSAFE_HEAP = false; // WNDR re-enabled 2026-08-19 post-check-fixes: the check() traps (RHIUpdateTexture3D/InitializeImmediateContexts) that masked as OOB are fixed; re-run SAFE_HEAP to name the remaining GENUINE pool-worker memory fault. alignfault suppressed client-side (IoStore unaligned reads are fine); segfault stays fatal.
 		static bool enableAA = true;
 		static bool enableDebug = false;
 		static bool enableDwarf5 = false; // debugging doesnt work well without this enabled, can crash compiler
@@ -638,6 +638,10 @@ namespace UnrealBuildTool
 				Result += " -g2"; // DIAG: keep function names in the wasm name section for symbolized stacks
 				//Result += " -sSAFE_HEAP_LOG=1";
 			}
+
+			// WNDR BADCOPY DIAG: redirect bulk mem ops to __wrap_* (SimplyStreamPlatformBootShims.cpp)
+			// which aborts with a -g2 named stack on an insane-size copy (corrupt size_t / stale ptr).
+			Result += " -Wl,--wrap=memcpy -Wl,--wrap=memmove";
 
 			if (enableShippingAssertions || useUBsan || useAsan || useLsan || enableSAFE_HEAP)
 			{

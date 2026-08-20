@@ -38,7 +38,12 @@ protected:
 		printf("WNDR WORKERSTK name=%s attr_stacksize=%zu\n", Name ? Name : "(null)", WndrAttrStk); fflush(stdout);
 		int rc = pthread_create(HandlePtr, AttrPtr, Proc, Arg);
 		if (rc == 0)
+		{
 			emscripten_set_thread_name(*HandlePtr, Name);
+			// WNDR: log the pthread handle so a faulting "Pthread 0x... sent an error"
+			// can be mapped back to its thread name.
+			printf("WNDR WORKERSTK name=%s pthread=%p attr_stacksize=%zu\n", Name ? Name : "(null)", (void*)*HandlePtr, WndrAttrStk); fflush(stdout);
+		}
 		return rc;
 	}
 
