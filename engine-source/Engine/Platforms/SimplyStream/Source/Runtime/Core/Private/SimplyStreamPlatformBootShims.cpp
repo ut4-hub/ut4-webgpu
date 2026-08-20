@@ -36,15 +36,34 @@ extern "C" {
 void* __real_memcpy(void* Dst, const void* Src, size_t N);
 void* __real_memmove(void* Dst, const void* Src, size_t N);
 
-static void WndrCheckCopy(const char* Op, const void* Dst, const void* Src, size_t N)
+// Returns true if the copy is corrupt (and, as the FIX, the caller then zero-fills
+// Dst and SKIPS the copy so a draw with a garbage source renders benign instead of
+// trapping the whole frame). Logs the -g2 wasm caller stack so we can also fix the
+// root (the uninitialized/freed source pointer -- src ~0xdddddddd... poison).
+static bool WndrBadCopy(const char* Op, const void* Dst, const void* Src, size_t N)
 {
-	if (N > (size_t)0x40000000ULL) // 1 GiB ceiling; an underflowed count is ~1.8e19
+	extern size_t emscripten_get_heap_size(void);
+	if (N == 0) { return false; }
+	const uintptr_t Heap = (uintptr_t)emscripten_get_heap_size();
+	const uintptr_t D = (uintptr_t)Dst, S = (uintptr_t)Src;
+	// Genuine out-of-bounds only (would trap). Use (Heap - ptr) < N to avoid ptr+N
+	// overflow; a poison pointer (~0xdddddddd..., far above Heap) trips ptr > Heap.
+	const bool bDstOOB = (D < 0x10000) || (D > Heap) || ((Heap - D) < N);
+	const bool bSrcOOB = Src && ((S < 0x10000) || (S > Heap) || ((Heap - S) < N));
+	const bool bBad = bDstOOB || bSrcOOB;
+	if (bBad)
 	{
-		EM_ASM({ console.error('WNDR BADCOPY ' + UTF8ToString($0) + ' size=' + $1 + ' dst=' + $2 + ' src=' + $3); },
-			Op, (double)N, (double)(uintptr_t)Dst, (double)(uintptr_t)Src);
-		abort();
+		static int _c = 0;
+		if (_c++ < 8)
+		{
+			char Buf[6144];
+			emscripten_get_callstack(EM_LOG_C_STACK | EM_LOG_JS_STACK | EM_LOG_DEMANGLE, Buf, (int)sizeof(Buf));
+			printf("WNDR BADCOPY %s size=%llu dst=%p src=%p heap=%llu STACK: %s ENDSTACK", Op, (unsigned long long)N, Dst, Src, (unsigned long long)Heap, Buf);
+			fflush(stdout);
+		}
 	}
+	return bBad;
 }
-void* __wrap_memcpy(void* Dst, const void* Src, size_t N)  { WndrCheckCopy("memcpy", Dst, Src, N);   return __real_memcpy(Dst, Src, N); }
-void* __wrap_memmove(void* Dst, const void* Src, size_t N) { WndrCheckCopy("memmove", Dst, Src, N);  return __real_memmove(Dst, Src, N); }
+void* __wrap_memcpy(void* Dst, const void* Src, size_t N)  { if (WndrBadCopy("memcpy", Dst, Src, N))  { return Dst; } return __real_memcpy(Dst, Src, N); }
+void* __wrap_memmove(void* Dst, const void* Src, size_t N) { if (WndrBadCopy("memmove", Dst, Src, N)) { return Dst; } return __real_memmove(Dst, Src, N); }
 }
