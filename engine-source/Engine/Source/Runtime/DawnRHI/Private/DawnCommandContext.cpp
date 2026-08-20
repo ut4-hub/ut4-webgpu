@@ -1006,6 +1006,7 @@ void FDawnCommandContext::RHIEndRenderPass()
 
 void FDawnCommandContext::SubmitToQueue()
 {
+	{ static uint32 _sq=0, _sn=0; if (CommandEncoder) { if(++_sq<=16||(_sq%300)==0){ printf("WNDR SUBMITQ n=%u ENCODER-VALID\n", _sq); fflush(stdout);} } else { if(++_sn<=16){ printf("WNDR SUBMITQ NULL-ENCODER n=%u\n", _sn); fflush(stdout);} } }
 	if (CommandEncoder)
 	{
 		// Issue-2 visibility: prove in the console whether frame submits happen

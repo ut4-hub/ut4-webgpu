@@ -1656,6 +1656,31 @@ RHI_API FGraphEventRef FRHICommandListExecutor::Submit(TConstArrayView<FRHIComma
 			CSV_SCOPED_TIMING_STAT(RHITFlushes, FlushRHIThreadTotal);
 			SCOPE_CYCLE_COUNTER(STAT_ExplicitWaitRHIThread);
 
+#if PLATFORM_WASM
+			// WNDR SINGLETHREAD: with no separate RHI thread, the submit dispatch task
+			// (Dispatch_CloseSubmission -> SubmitToQueue -> wgpuQueueSubmit) is enqueued to
+			// this (game/render) thread's own TaskGraph queue, but single-threaded on the
+			// game-thread-pthread that queue loses its wakeup, so WaitUntilTaskCompletes
+			// parks forever -> wgpuQueueSubmit never runs -> presentedFrame=-1. Instead of
+			// parking, PUMP our own named-thread queue: run the pending dispatch/submit
+			// tasks inline until the completion fence is signalled. All prerequisite tasks
+			// are on this same thread's queue (Bypass, no RHI thread), so this converges.
+			if (!IsRunningRHIInSeparateThread())
+			{
+				const ENamedThreads::Type WndrLocal = ENamedThreads::GetRenderThread_Local();
+				int32 WndrSpins = 0;
+				while (CompletionEvent && !CompletionEvent->IsComplete() && WndrSpins++ < 200000)
+				{
+					FTaskGraphInterface::Get().ProcessThreadUntilIdle(WndrLocal);
+				}
+				if (CompletionEvent && !CompletionEvent->IsComplete())
+				{
+					// Fallback (should not happen single-threaded): park as before.
+					FTaskGraphInterface::Get().WaitUntilTaskCompletes(CompletionEvent, WndrLocal);
+				}
+			}
+			else
+#endif
 			FTaskGraphInterface::Get().WaitUntilTaskCompletes(CompletionEvent, ENamedThreads::GetRenderThread_Local());
 		}
 
