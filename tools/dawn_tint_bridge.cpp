@@ -822,6 +822,297 @@ namespace
 		}
 	}
 
+	// Tint's SPIR-V reader hard-ICEs on ANY branch whose destination is a case
+	// block of an enclosing OpSwitch ("switch fallthrough not supported by the
+	// SPIR-V reader", parser.cc:3324 EmitBranch). DXC emits exactly that
+	// pattern for GROUPED HLSL case labels -- `case 1: case 10: case 11:
+	// return X;` becomes case blocks {OpLabel; OpBranch <next-case-block>}.
+	// UE's ShadingModels.ush IntegrateBxDF() (line ~1139: MSM DefaultLit/
+	// SingleLayerWater/ThinTranslucent grouped) is compiled into EVERY lit
+	// ES3.1 mobile base-pass pixel shader, so this single ICE killed the
+	// entire material base pass (empirically: all 150 dumped failing
+	// TMobileBasePassPS* jobs in the 2026-08-15 es31 cook die here -> null
+	// shader maps -> black world).
+	// Fix: for each OpSwitch, resolve every case/default target that is a
+	// trivial forwarder block ({OpLabel; [OpLine/OpNoLine;] OpBranch M}
+	// with M another target of the SAME switch) to its final destination.
+	// Multiple case values sharing one target label is the form Tint's
+	// EmitSwitch explicitly supports ("Determine if we've seen this block
+	// and should combine selectors" -> multi-selector WGSL case). Orphaned
+	// forwarder blocks are deleted and any OpPhi entries naming them as
+	// parent are re-parented to the switch's header block (their value
+	// flowed through the empty forwarder unchanged), merging duplicates.
+	// Conservative bails: 64-bit int types present (OpSwitch literals would
+	// be 2 words), a forwarder referenced by any other branch, or phi
+	// entries that would merge with DIFFERENT values.
+	void FlattenSwitchCaseFallthrough(std::vector<uint32_t>& Spirv)
+	{
+		if (Spirv.size() < 5) return;
+		const uint32_t OpLineOp = 8, OpTypeIntOp = 21, OpPhiOp = 245,
+			OpSelectionMergeOp = 247, OpLabelOp = 248, OpBranchOp = 249,
+			OpBranchCondOp = 250, OpSwitchOp = 251, OpNoLineOp = 317;
+
+		struct FBlockRange { size_t Begin = 0; size_t End = 0; };
+		std::unordered_map<uint32_t, uint32_t> Forward;      // empty block label -> its OpBranch target
+		std::unordered_map<uint32_t, FBlockRange> FwdRange;  // empty block label -> word range for deletion
+		struct FSwitchRec { size_t Idx = 0; uint32_t Wc = 0; uint32_t Header = 0; };
+		std::vector<FSwitchRec> Switches;
+
+		// Pass 1: find empty forwarder blocks, all switches (with their header
+		// label), and bail on 64-bit ints.
+		{
+			uint32_t CurLabel = 0; size_t CurLabelIdx = 0; bool CurEmpty = false;
+			size_t i = 5;
+			while (i < Spirv.size())
+			{
+				const uint32_t w0 = Spirv[i], op = w0 & 0xFFFFu, wc = w0 >> 16;
+				if (wc == 0 || i + wc > Spirv.size()) return; // malformed; do nothing
+				if (op == OpTypeIntOp && wc >= 4 && Spirv[i + 2] == 64u) return; // 64-bit switch literals unsupported here
+				if (op == OpLabelOp) { CurLabel = Spirv[i + 1]; CurLabelIdx = i; CurEmpty = true; }
+				else if (op == OpLineOp || op == OpNoLineOp) { /* stays empty */ }
+				else if (op == OpBranchOp && CurEmpty && CurLabel != 0)
+				{
+					Forward[CurLabel] = Spirv[i + 1];
+					FwdRange[CurLabel] = { CurLabelIdx, i + wc };
+					CurEmpty = false;
+				}
+				else
+				{
+					if (op == OpSwitchOp) { Switches.push_back({ i, wc, CurLabel }); }
+					CurEmpty = false;
+				}
+				i += wc;
+			}
+		}
+		if (Switches.empty() || Forward.empty()) return;
+
+		// Reference scan helper: is label used as a branch target anywhere
+		// besides switch SwIdx and outside the blocks being deleted with it?
+		// (A CHAIN of forwarders -- %A:{Label;Branch %B} with %B itself a
+		// forwarder -- makes deleted %A's own OpBranch reference deleted %B;
+		// those internal references vanish with the deletion, so instructions
+		// inside any to-be-deleted range must not count.)
+		auto ReferencedOutside = [&](uint32_t Label, size_t SwIdx, const std::unordered_map<uint32_t, uint32_t>& Removing) -> bool
+		{
+			auto InRemoving = [&](size_t Idx) -> bool
+			{
+				for (const auto& P : Removing)
+				{
+					auto RIt = FwdRange.find(P.first);
+					if (RIt != FwdRange.end() && Idx >= RIt->second.Begin && Idx < RIt->second.End) return true;
+				}
+				return false;
+			};
+			size_t i = 5;
+			while (i < Spirv.size())
+			{
+				const uint32_t w0 = Spirv[i], op = w0 & 0xFFFFu, wc = w0 >> 16;
+				if (wc == 0 || i + wc > Spirv.size()) return true;
+				if (i != SwIdx && !InRemoving(i))
+				{
+					if (op == OpBranchOp && Spirv[i + 1] == Label) return true;
+					if (op == OpBranchCondOp && wc >= 4 && (Spirv[i + 2] == Label || Spirv[i + 3] == Label)) return true;
+					if (op == OpSwitchOp)
+					{
+						for (uint32_t k = 2; k < wc; ++k) if (Spirv[i + k] == Label) return true;
+					}
+				}
+				i += wc;
+			}
+			return false;
+		};
+
+		std::unordered_map<uint32_t, uint32_t> Reparent; // deleted forwarder label -> switch header label
+		std::vector<FBlockRange> Deletions;
+		bool bAnyEdit = false;
+
+		for (const FSwitchRec& Sw : Switches)
+		{
+			const size_t i = Sw.Idx; const uint32_t wc = Sw.Wc;
+			if (wc < 3) continue;
+			// Operand layout: [selector, default, (literal, label)*]
+			std::vector<size_t> TargetSlots; // word offsets (within instr) holding labels
+			TargetSlots.push_back(2); // default
+			for (uint32_t k = 4; k < wc; k += 2) TargetSlots.push_back(k); // case labels
+			std::unordered_map<uint32_t, bool> TargetSet;
+			for (size_t Slot : TargetSlots) TargetSet[Spirv[i + Slot]] = true;
+
+			// Resolve retargets.
+			std::unordered_map<uint32_t, uint32_t> Final; // forwarder -> resolved target
+			bool bSwitchEdits = false;
+			for (size_t Slot : TargetSlots)
+			{
+				uint32_t L = Spirv[i + Slot];
+				uint32_t Cur = L; int Hops = 0;
+				while (Hops++ < 64)
+				{
+					auto It = Forward.find(Cur);
+					if (It == Forward.end()) break;
+					const uint32_t Next = It->second;
+					if (!TargetSet.count(Next)) break; // forwards outside this switch (e.g. to merge) -- legal, leave it
+					Cur = Next;
+				}
+				if (Cur != L) { Final[L] = Cur; bSwitchEdits = true; }
+			}
+			if (!bSwitchEdits) continue;
+
+			// Safety: every retargeted forwarder must have no other references.
+			bool bSafe = true;
+			for (const auto& P : Final)
+			{
+				if (ReferencedOutside(P.first, i, Final)) { bSafe = false; break; }
+			}
+			if (!bSafe) continue;
+
+			// Phi safety/plan: phis whose parent is a removed forwarder get
+			// re-parented to the switch header; merged duplicate (value,parent)
+			// pairs must agree on the value. Verify before committing.
+			{
+				std::unordered_map<uint32_t, bool> RemovedSet;
+				for (const auto& P : Final) RemovedSet[P.first] = true;
+				size_t j = 5; bool bPhiSafe = true;
+				while (j < Spirv.size() && bPhiSafe)
+				{
+					const uint32_t w0 = Spirv[j], op = w0 & 0xFFFFu, pwc = w0 >> 16;
+					if (pwc == 0 || j + pwc > Spirv.size()) { bPhiSafe = false; break; }
+					if (op == OpPhiOp)
+					{
+						// pairs at [3..pwc) as (value, parent)
+						std::unordered_map<uint32_t, uint32_t> ValByParent;
+						for (uint32_t k = 3; k + 1 < pwc; k += 2)
+						{
+							uint32_t Val = Spirv[j + k], Par = Spirv[j + k + 1];
+							if (RemovedSet.count(Par)) Par = Sw.Header;
+							auto It = ValByParent.find(Par);
+							if (It == ValByParent.end()) ValByParent[Par] = Val;
+							else if (It->second != Val) { bPhiSafe = false; break; } // would merge different values
+						}
+					}
+					j += pwc;
+				}
+				if (!bPhiSafe) continue;
+				// Commit this switch: rewrite operands in place, queue deletions + reparenting.
+				for (size_t Slot : TargetSlots)
+				{
+					auto It = Final.find(Spirv[i + Slot]);
+					if (It != Final.end()) Spirv[i + Slot] = It->second;
+				}
+				for (const auto& P : Final)
+				{
+					Reparent[P.first] = Sw.Header;
+					Deletions.push_back(FwdRange[P.first]);
+				}
+				bAnyEdit = true;
+			}
+		}
+		if (!bAnyEdit) return;
+
+		// Rebuild: drop deleted forwarder blocks; rewrite/merge phi entries
+		// naming them as parents.
+		auto IsDeleted = [&](size_t Idx) -> bool
+		{
+			for (const FBlockRange& R : Deletions) if (Idx >= R.Begin && Idx < R.End) return true;
+			return false;
+		};
+		std::vector<uint32_t> Out; Out.reserve(Spirv.size());
+		Out.insert(Out.end(), Spirv.begin(), Spirv.begin() + 5);
+		size_t i = 5;
+		while (i < Spirv.size())
+		{
+			const uint32_t w0 = Spirv[i], op = w0 & 0xFFFFu, wc = w0 >> 16;
+			if (wc == 0 || i + wc > Spirv.size()) { Out.insert(Out.end(), Spirv.begin() + i, Spirv.end()); break; }
+			if (IsDeleted(i)) { i += wc; continue; }
+			if (op == OpPhiOp)
+			{
+				bool bTouches = false;
+				for (uint32_t k = 3; k + 1 < wc; ++k)
+				{
+					if (Reparent.count(Spirv[i + k + 1]) && ((k - 3) % 2 == 0)) { bTouches = true; break; }
+				}
+				if (bTouches)
+				{
+					std::vector<uint32_t> Pairs; // (value,parent), deduped after reparenting
+					std::unordered_map<uint32_t, bool> SeenParent;
+					for (uint32_t k = 3; k + 1 < wc; k += 2)
+					{
+						uint32_t Val = Spirv[i + k], Par = Spirv[i + k + 1];
+						auto It = Reparent.find(Par);
+						if (It != Reparent.end()) Par = It->second;
+						if (SeenParent.count(Par)) continue; // duplicate: value equality was verified pre-commit
+						SeenParent[Par] = true;
+						Pairs.push_back(Val); Pairs.push_back(Par);
+					}
+					const uint32_t NewWc = 3u + (uint32_t)Pairs.size();
+					Out.push_back((NewWc << 16) | OpPhiOp);
+					Out.push_back(Spirv[i + 1]); Out.push_back(Spirv[i + 2]);
+					Out.insert(Out.end(), Pairs.begin(), Pairs.end());
+					i += wc; continue;
+				}
+			}
+			Out.insert(Out.end(), Spirv.begin() + i, Spirv.begin() + i + wc);
+			i += wc;
+		}
+		Spirv = std::move(Out);
+	}
+
+	// Tint's SPIR-V reader has no handlers for the non-finite classification
+	// opcodes (TINT_UNIMPLEMENTED parser.cc:2331 "unhandled SPIR-V
+	// instruction: 156/157/158" -- OpIsNan/OpIsInf/OpIsFinite; WGSL has no
+	// isnan/isinf builtins at all, by design). UE shaders use them as
+	// non-finite guards (LWC math, mobile safety clamps). Lower each to a
+	// Tint-supported float comparison on the same operand:
+	//   OpIsNan(x)    -> OpFUnordNotEqual(x, x)  -- EXACT (unordered != is true iff NaN)
+	//   OpIsInf(x)    -> OpFOrdNotEqual(x, x)    -- constant FALSE ("no value is inf")
+	//   OpIsFinite(x) -> OpFOrdEqual(x, x)       -- "not NaN" (= finite, given no-inf)
+	// Treating every value as non-inf matches this pipeline's existing
+	// LegalizeNonFiniteConstants clamp (Inf literals -> FLT_MAX) and WGSL's
+	// own non-guaranteed Inf semantics; the guards only exist to stop Inf
+	// propagation on edge-case pixels. Result type (bool or vector-of-bool)
+	// and operand ids are reused verbatim; comparisons are component-wise on
+	// vectors, so the swap is type-correct for both scalar and vector forms.
+	// (4-word instruction becomes 5 words -- second operand repeats x -- so
+	// the stream is rebuilt rather than patched in place.)
+	void LowerNonFiniteChecks(std::vector<uint32_t>& Spirv)
+	{
+		if (Spirv.size() < 5) return;
+		const uint32_t OpIsNanOp = 156, OpIsInfOp = 157, OpIsFiniteOp = 158;
+		const uint32_t OpFOrdEqualOp = 180, OpFOrdNotEqualOp = 182, OpFUnordNotEqualOp = 183;
+		bool bAny = false;
+		{
+			size_t i = 5;
+			while (i < Spirv.size())
+			{
+				const uint32_t w0 = Spirv[i], op = w0 & 0xFFFFu, wc = w0 >> 16;
+				if (wc == 0 || i + wc > Spirv.size()) return;
+				if ((op == OpIsNanOp || op == OpIsInfOp || op == OpIsFiniteOp) && wc == 4) { bAny = true; break; }
+				i += wc;
+			}
+		}
+		if (!bAny) return;
+		std::vector<uint32_t> Out; Out.reserve(Spirv.size() + 16);
+		Out.insert(Out.end(), Spirv.begin(), Spirv.begin() + 5);
+		size_t i = 5;
+		while (i < Spirv.size())
+		{
+			const uint32_t w0 = Spirv[i], op = w0 & 0xFFFFu, wc = w0 >> 16;
+			if (wc == 0 || i + wc > Spirv.size()) { Out.insert(Out.end(), Spirv.begin() + i, Spirv.end()); break; }
+			if ((op == OpIsNanOp || op == OpIsInfOp || op == OpIsFiniteOp) && wc == 4)
+			{
+				const uint32_t NewOp = (op == OpIsNanOp) ? OpFUnordNotEqualOp
+					: (op == OpIsInfOp) ? OpFOrdNotEqualOp : OpFOrdEqualOp;
+				Out.push_back((5u << 16) | NewOp);
+				Out.push_back(Spirv[i + 1]); // result type (bool / vec<bool>)
+				Out.push_back(Spirv[i + 2]); // result id
+				Out.push_back(Spirv[i + 3]); // x
+				Out.push_back(Spirv[i + 3]); // x again
+				i += wc; continue;
+			}
+			Out.insert(Out.end(), Spirv.begin() + i, Spirv.begin() + i + wc);
+			i += wc;
+		}
+		Spirv = std::move(Out);
+	}
+
 // PS binding-namespace separation: VS and PS are cross-compiled INDEPENDENTLY, so each
 // stage's first uniform buffer lands at @binding(0). Merged into one WebGPU bind group
 // they collide (one binding = one buffer) and the VS ViewProjection is lost -> geometry
@@ -931,6 +1222,8 @@ static FDawnTintCookResult DawnLegalizeAndCookImpl(const unsigned int* SpirvWord
 	StripViewportIndexLayer(Spirv);
 	ForceExplicitLodSamples(Spirv);
 	NeutralizeDerivatives(Spirv);
+	FlattenSwitchCaseFallthrough(Spirv);
+	LowerNonFiniteChecks(Spirv);
 
 	std::string Wgsl, TintError;
 	if (!SpirvToWgsl(Spirv, Wgsl, TintError))
@@ -939,6 +1232,58 @@ static FDawnTintCookResult DawnLegalizeAndCookImpl(const unsigned int* SpirvWord
 		Out.Success = 0;
 		Out.Diagnostic = DupToMalloc(Msg, Out.DiagnosticLen);
 		return Out;
+	}
+
+	// --- WNDR: restore real uniform-buffer variable names in the WGSL ---
+	// Tint's SPIR-V->IR reader discards uniform-buffer VARIABLE names (emits
+	// synthetic v / v_1 / ...). The DawnRHI runtime binds UE static uniform
+	// buffers (View, MobileBasePass, ...) by matching the shader's WGSL var
+	// name against the UB's shader name, so the synthetic names must be
+	// restored or the scene View transform never binds (black world).
+	{
+		auto IsWordCh = [](char c) -> bool {
+			return (c>='0'&&c<='9')||(c>='A'&&c<='Z')||(c>='a'&&c<='z')||c=='_';
+		};
+		for (const FBinding& RB : ReflectedBindings)
+		{
+			if (RB.Kind != DawnBindingKind_UniformBuffer) continue;
+			if (RB.Set < 0 || RB.Binding < 0) continue;
+			// Sanitize: drop a leading "type."/"type_" and a leading 'F', keep
+			// only identifier chars.  type.View / View / FView... -> View.
+			std::string Real = RB.Name;
+			for (const char* Pfx : { "type.", "type_" }) {
+				size_t L = std::strlen(Pfx);
+				if (Real.size() > L && Real.compare(0, L, Pfx) == 0) { Real = Real.substr(L); break; }
+			}
+			{ std::string T; for (char c : Real) if (IsWordCh(c)) T += c; Real.swap(T); }
+			if (Real.empty() || Real == "Globals" || Real == "_Globals") continue;
+			if (Real[0] >= '0' && Real[0] <= '9') Real = std::string("_") + Real;
+			char Needle[96];
+			std::snprintf(Needle, sizeof(Needle), "@group(%du) @binding(%du) var<uniform> ", RB.Set, RB.Binding);
+			size_t P = Wgsl.find(Needle);
+			if (P == std::string::npos) continue;
+			size_t IdStart = P + std::strlen(Needle);
+			size_t IdEnd = IdStart;
+			while (IdEnd < Wgsl.size() && IsWordCh(Wgsl[IdEnd])) ++IdEnd;
+			std::string OldId = Wgsl.substr(IdStart, IdEnd - IdStart);
+			if (OldId.empty() || OldId == Real) continue;
+			// Whole-word replace OldId -> Real throughout the WGSL.
+			std::string NewWgsl; NewWgsl.reserve(Wgsl.size() + 64);
+			size_t Q = 0;
+			while (Q < Wgsl.size())
+			{
+				size_t Hit = Wgsl.find(OldId, Q);
+				if (Hit == std::string::npos) { NewWgsl.append(Wgsl, Q, std::string::npos); break; }
+				NewWgsl.append(Wgsl, Q, Hit - Q);
+				bool LeftOk = (Hit == 0) || !IsWordCh(Wgsl[Hit-1]);
+				size_t After = Hit + OldId.size();
+				bool RightOk = (After >= Wgsl.size()) || !IsWordCh(Wgsl[After]);
+				if (LeftOk && RightOk) NewWgsl += Real; else NewWgsl.append(OldId);
+				Q = After;
+			}
+			Wgsl.swap(NewWgsl);
+			if (std::getenv("DAWN_DEBUG_REFLECT")) std::fprintf(stderr, "[wndr-rename] set=%d binding=%d %s -> %s\n", RB.Set, RB.Binding, OldId.c_str(), Real.c_str());
+		}
 	}
 
 	Out.Success = 1;
